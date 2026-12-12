@@ -1,0 +1,94 @@
+# hypr-grouptabs
+
+Custom tab bar for Hyprland window groups, drawn with Quickshell. Built for
+Omarchy (Hyprland 0.57, Quickshell 0.3).
+
+Hyprland's own group bar only styles a tab as "active" while that window has
+keyboard focus. In a group you're not working in, every tab looks the same, so
+you can't tell which window is on top. This overlay fixes that:
+
+- **App icon** on every tab (desktop entry, Omarchy web app icon, or the TUI's name).
+- **Dot + outline + underline on the current tab**, whether or not the group
+  has focus.
+- **Brighter style** (blue fill, orange dot) when the group itself is focused.
+- Solid tab backgrounds, so grouped windows stand out from single windows.
+
+## How it works
+
+1. `hypr/grouptabs.lua` keeps Hyprland's group bar but makes it invisible: no
+   titles, no fills, transparent colors, 24px tall. Hyprland still reserves
+   that strip above each group and still handles clicks in it (switch tab,
+   middle-click close, drag a tab out), because it picks the tab from the click
+   position.
+2. `shell.qml` runs in Quickshell and draws the tabs into that strip:
+   - Tiled groups are drawn on the **bottom** layer, under all windows. They
+     show through Hyprland's transparent strip, and floating windows still
+     cover them correctly.
+   - Floating groups and groups on a special workspace (scratchpad) are drawn
+     on the **top** layer.
+   - The overlay never takes input (`mask: Region {}`).
+3. `scripts/snapshot.sh` reads `hyprctl -j clients/monitors/getoption/getprop`.
+   The current tab is the group member Hyprland reports as `visible: true`.
+   It runs on every Hyprland event, a few more times right after (windows
+   animate), and every `pollMs` while groups are on screen, because Hyprland
+   sends no event when a tiled window is resized.
+4. `scripts/icon-index.sh` indexes hicolor and pixmap icons, which Quickshell's
+   themed lookup can miss (Omarchy web app icons live in
+   `~/.local/share/icons/hicolor`).
+
+Tab geometry mirrors Hyprland's `CHyprGroupBarDecoration::draw`: the bar box
+spans the window plus its border, and tab *i* starts at
+`i * (tabWidth + gaps_in)`, where `tabWidth = (width - gaps_in * (n - 1)) / n`.
+
+## Install
+
+Already wired up on this machine:
+
+- `~/.config/hypr/looknfeel.lua` loads `hypr/grouptabs.lua` (only if it exists).
+- `~/.config/hypr/autostart.lua` runs `qs -p ~/Projects/hypr-grouptabs`.
+
+Run or restart by hand:
+
+```bash
+pkill -f "^qs -p $HOME/Projects/hypr-grouptabs"; setsid qs -p ~/Projects/hypr-grouptabs >/dev/null 2>&1 &
+```
+
+## Customize
+
+Edit `settings.json`; it hot-reloads. Colors are `#AARRGGBB` or `#RRGGBB`.
+
+| Key | Meaning |
+|-----|---------|
+| `tabColor`, `tabTextColor` | Other tabs |
+| `currentTab*`, `currentDotColor` | Current tab of a group that doesn't have focus |
+| `focusedTab*`, `focusedDotColor` | Current tab of the focused group |
+| `showIcons`, `iconSize` | App icons |
+| `showDot`, `dotSize` | Dot on the current tab |
+| `underlineHeight` | Underline on the current tab (0 = off) |
+| `radius`, `fontFamily`, `fontSize` | Tab shape and text |
+| `pollMs` | Poll interval while groups are on screen |
+| `yOffset` | Nudge tabs up/down if they don't line up |
+
+The tab height and the gap between tabs come from `hypr/grouptabs.lua`
+(`indicator_height`, `gaps_in`, `gaps_out`); the overlay reads them from
+Hyprland, so edit them there and reload Hyprland.
+
+## Remove
+
+1. Delete the `hypr-grouptabs` lines from `~/.config/hypr/looknfeel.lua` and
+   `~/.config/hypr/autostart.lua`.
+2. `hyprctl reload` and stop the overlay (`pkill -f "^qs -p .*hypr-grouptabs"`).
+
+Hyprland's own tab bar, styled in `looknfeel.lua`, comes back.
+
+## Known limits
+
+- If the overlay isn't running, the group bar area is empty (Hyprland's bar is
+  invisible). Restart the overlay, or remove the `looknfeel.lua` lines.
+- Tabs jump to their new position when a window moves instead of animating with
+  it, and don't slide with workspace-switch animations.
+- Stacked group bars (`group:groupbar:stacked`) aren't supported; the overlay
+  draws nothing then.
+- Floating groups are on the top layer, so another floating window dragged over
+  their tab strip will be covered by the tabs.
+- Colors are fixed (Tokyo Night) and don't follow Omarchy theme changes.
