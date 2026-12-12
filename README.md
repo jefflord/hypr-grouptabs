@@ -40,14 +40,58 @@ Tab geometry mirrors Hyprland's `CHyprGroupBarDecoration::draw`: the bar box
 spans the window plus its border, and tab *i* starts at
 `i * (tabWidth + gaps_in)`, where `tabWidth = (width - gaps_in * (n - 1)) / n`.
 
+## Requirements
+
+- Hyprland with a Lua config (built on 0.57)
+- [Quickshell](https://quickshell.org) (`qs`, built on 0.3)
+- `bash`, `jq`, and `gawk` as `awk` (other awks can't run the icon index)
+
+Only tested on Omarchy. Nothing in the overlay depends on it, but other setups
+are untested.
+
 ## Install
 
-Already wired up on this machine:
+1. Clone the repo. The steps below assume this path; change it in both config
+   lines if you put it somewhere else.
 
-- `~/.config/hypr/looknfeel.lua` loads `hypr/grouptabs.lua` (only if it exists).
-- `~/.config/hypr/autostart.lua` runs `qs -p ~/Projects/hypr-grouptabs`.
+   ```bash
+   git clone https://github.com/jefflord/hypr-grouptabs.git ~/Projects/hypr-grouptabs
+   ```
 
-Run or restart by hand:
+2. Load the Hyprland side, **after** any group bar settings of your own so it
+   overrides them. On Omarchy, add this to the end of
+   `~/.config/hypr/looknfeel.lua`; otherwise use `~/.config/hypr/hyprland.lua`.
+
+   ```lua
+   local grouptabs = os.getenv("HOME") .. "/Projects/hypr-grouptabs/hypr/grouptabs.lua"
+   if io.open(grouptabs, "r") then
+     dofile(grouptabs)
+   end
+   ```
+
+3. Start the overlay at login. On Omarchy, add this to
+   `~/.config/hypr/autostart.lua`:
+
+   ```lua
+   o.launch_on_start("qs -p " .. os.getenv("HOME") .. "/Projects/hypr-grouptabs")
+   ```
+
+   Otherwise, add this to `~/.config/hypr/hyprland.lua`:
+
+   ```lua
+   hl.on("hyprland.start", function()
+     hl.exec_cmd("qs -p " .. os.getenv("HOME") .. "/Projects/hypr-grouptabs")
+   end)
+   ```
+
+4. Run `hyprctl reload`, check `hyprctl configerrors`, then start the overlay
+   without logging out:
+
+   ```bash
+   setsid qs -p ~/Projects/hypr-grouptabs >/dev/null 2>&1 &
+   ```
+
+To restart it later:
 
 ```bash
 pkill -f "^qs -p $HOME/Projects/hypr-grouptabs"; setsid qs -p ~/Projects/hypr-grouptabs >/dev/null 2>&1 &
@@ -75,16 +119,15 @@ Hyprland, so edit them there and reload Hyprland.
 
 ## Remove
 
-1. Delete the `hypr-grouptabs` lines from `~/.config/hypr/looknfeel.lua` and
-   `~/.config/hypr/autostart.lua`.
+1. Delete the lines you added in steps 2 and 3 of the install.
 2. `hyprctl reload` and stop the overlay (`pkill -f "^qs -p .*hypr-grouptabs"`).
 
-Hyprland's own tab bar, styled in `looknfeel.lua`, comes back.
+Hyprland's own tab bar comes back.
 
 ## Known limits
 
 - If the overlay isn't running, the group bar area is empty (Hyprland's bar is
-  invisible). Restart the overlay, or remove the `looknfeel.lua` lines.
+  invisible). Restart the overlay, or remove the lines from install step 2.
 - Tabs jump to their new position when a window moves instead of animating with
   it, and don't slide with workspace-switch animations.
 - Stacked group bars (`group:groupbar:stacked`) aren't supported; the overlay
@@ -92,3 +135,7 @@ Hyprland's own tab bar, styled in `looknfeel.lua`, comes back.
 - Floating groups are on the top layer, so another floating window dragged over
   their tab strip will be covered by the tabs.
 - Colors are fixed (Tokyo Night) and don't follow Omarchy theme changes.
+
+## License
+
+[MIT](LICENSE)
