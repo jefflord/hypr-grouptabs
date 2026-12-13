@@ -33,13 +33,16 @@ you can't tell which window is on top. This overlay fixes that:
      show through Hyprland's transparent strip, and floating windows still
      cover them correctly.
    - Floating groups and groups on a special workspace (scratchpad) are drawn
-     on the **top** layer.
+     on the **top** layer. That layer is above every window, so the overlay
+     cuts out the parts that floating windows stacked above the group cover.
    - The overlay never takes input (`mask: Region {}`).
-3. `scripts/snapshot.sh` reads `hyprctl -j clients/monitors/getoption/getprop`.
+3. `scripts/snapshot.sh` reads `clients`, `monitors`, `getoption` and `getprop`
+   from `hyprctl` in two batches.
    The current tab is the group member Hyprland reports as `visible: true`.
    It runs on every Hyprland event, a few more times right after (windows
    animate), and every `pollMs` while groups are on screen, because Hyprland
-   sends no event when a tiled window is resized.
+   sends no event when a tiled window is resized. While a floating window is
+   dragged near tabs on the top layer, it runs about 20-30 times a second.
 4. `scripts/icon-index.sh` indexes hicolor and pixmap icons, which Quickshell's
    themed lookup can miss (Omarchy web app icons live in
    `~/.local/share/icons/hicolor`).
@@ -119,6 +122,7 @@ Edit `settings.json`; it hot-reloads. Colors are `#AARRGGBB` or `#RRGGBB`.
 | `underlineHeight` | Underline on the current tab (0 = off) |
 | `radius`, `fontFamily`, `fontSize` | Tab shape and text |
 | `pollMs` | Poll interval while groups are on screen |
+| `noTitlebarClasses` | Regex of window classes that get no hyprbars title bar when floating. The default matches Omarchy's rules |
 | `yOffset` | Nudge tabs up/down if they don't line up |
 
 The tab height and the gap between tabs come from `hypr/grouptabs.lua`
@@ -140,8 +144,12 @@ Hyprland's own tab bar comes back.
   it, and don't slide with workspace-switch animations.
 - Stacked group bars (`group:groupbar:stacked`) aren't supported; the overlay
   draws nothing then.
-- Floating groups are on the top layer, so another floating window dragged over
-  their tab strip will be covered by the tabs.
+- When you drag a floating window over the tabs of a floating or scratchpad
+  group, the cutout trails slightly behind it.
+- Hyprland doesn't report which windows have a hyprbars title bar, so the
+  overlay works it out from Omarchy's rules. If your rules differ, set
+  `noTitlebarClasses`; otherwise cutouts and floating groups' tabs can be off by
+  the height of a title bar.
 - Colors are fixed (Tokyo Night) and don't follow Omarchy theme changes.
 
 ## License

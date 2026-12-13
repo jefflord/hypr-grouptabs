@@ -9,6 +9,7 @@
 // This overlay only paints; it never takes input.
 
 import QtQuick
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
@@ -21,9 +22,14 @@ ShellRoot {
   readonly property string snapshotScript: repoDir + "/scripts/snapshot.sh"
 
   // Groups currently on screen, each:
-  // { monitor, layer: "top"|"bottom", x, y, w, h, gapsIn, focused,
+  // { key, monitor, layer: "top"|"bottom", x, y, w, h, gapsIn, focused,
   //   tabs: [{ address, title, cls, current }] }
   property var groups: []
+
+  // Parts of top-layer groups that windows above them cover, by group key:
+  // { key: [{ x, y, w, h, r }] }, relative to the group's tab strip. Kept apart
+  // from `groups` so dragging a window over the tabs doesn't rebuild them.
+  property var covers: ({})
 
   // ---- Settings (settings.json, hot-reloaded) ----------------------------
 
@@ -46,6 +52,7 @@ ShellRoot {
       property int pollMs: 400
       property int yOffset: 0
       property int underlineHeight: 2
+      property string noTitlebarClasses: "((google-)?[cC]hrom(e|ium)|[bB]rave-(browser|origin)|[mM]icrosoft-edge|Vivaldi-stable|helium|WebcamOverlay-.*)"
 
       property string tabColor: "#f21f2335"
       property string tabTextColor: "#a9b1d6"
@@ -112,16 +119,43 @@ ShellRoot {
     }
   }
 
-  // Safety poll: tiled resizes don't emit events. Fast while groups are on
-  // screen, slow otherwise.
+  // True while a floating window moves near top-layer tabs, so the cutouts
+  // below can follow it. Dragging emits no events.
+  property bool floatsMoving: false
+  property string lastFloatsJson: ""
   Timer {
-    interval: root.groups.length > 0 ? Math.max(100, settings.pollMs) : 3000
+    id: floatsSettled
+    interval: 1000
+    onTriggered: root.floatsMoving = false
+  }
+
+  // Safety poll: tiled resizes and drags don't emit events. Fast while groups
+  // are on screen, faster while a window is dragged, slow otherwise.
+  Timer {
+    interval: root.groups.length === 0 ? 3000
+            : root.floatsMoving ? 33 : Math.max(100, settings.pollMs)
     repeat: true
     running: true
     onTriggered: root.refresh()
   }
 
   Component.onCompleted: refresh()
+
+  // Height of the title bar the hyprbars plugin draws above a window (inside its
+  // border), or 0. Hyprland reports neither the bar nor the rule that turns it
+  // off, so this follows Omarchy's rules: bars go on floating windows with the
+  // plugin's tag, except `noTitlebarClasses` and picture-in-picture.
+  function titlebarHeight(c, o) {
+    if (!o.titlebars) return 0
+    var tags = (c.tags || []).map(t => t.replace(/\*$/, ""))
+    if (o.titlebarTag && (!c.floating || tags.indexOf(o.titlebarTag) === -1)) return 0
+    if (tags.indexOf("pip") !== -1) return 0
+    try {
+      if (settings.noTitlebarClasses !== ""
+          && new RegExp("^(?:" + settings.noTitlebarClasses + ")$").test(c.class)) return 0
+    } catch (e) { console.warn("hypr-grouptabs: noTitlebarClasses:", e) }
+    return o.titlebarHeight
+  }
 
   function applySnapshot(text) {
 
@@ -130,7 +164,7 @@ ShellRoot {
     if (!data || !data.clients) return
 
     var o = data.options || {}
-    if (!o.enabled || o.stacked) { root.groups = []; return }
+    if (!o.enabled || o.stacked) { root.groups = []; root.covers = {}; root.lastGroupsJson = ""; return }
 
     var extents = o.gapsOut * (1 + o.keepUpperGap) + o.indicatorHeight + o.indicatorGap
                   + ((o.gradients || o.renderTitles) ? o.height : 0)
@@ -138,15 +172,41 @@ ShellRoot {
     var monitors = {}
     for (var m of data.monitors) monitors[m.id] = m
 
+    // A window's outer box: border, title bar and (if grouped) tab strip.
+    function outerBox(c) {
+      var b = (data.borders && data.borders[c.address]) || 0
+      var rounding = (data.roundings && data.roundings[c.address]) || 0
+      var above = b + root.titlebarHeight(c, o) + (c.grouped.length > 0 ? extents : 0)
+      return { x: c.at[0] - b, y: c.at[1] - above,
+               w: c.size[0] + 2 * b, h: c.size[1] + above + b,
+               r: rounding > 0 ? rounding + b : 0 }
+    }
+
     var byAddress = {}
-    var fullscreenWs = {}
-    for (var c of data.clients) {
+    var stacking = {}
+    var floats = []
+    var fullscreenWs = {}   // by name: special workspaces have no id
+    for (var i = 0; i < data.clients.length; i++) {
+      var c = data.clients[i]
       byAddress[c.address] = c
-      if (c.fullscreen === 2 || c.fullscreen === 3) fullscreenWs[c.workspace.id] = c.address
+      stacking[c.address] = i
+      if (c.floating && c.visible && c.mapped && !c.hidden) floats.push(c)
+      if (c.fullscreen === 2 || c.fullscreen === 3) fullscreenWs[c.workspace.name] = c.address
+    }
+
+    // Whether floating window f is drawn above group member c. Hyprland draws
+    // tiled, then floating, then pinned windows, each in list order.
+    function isAbove(f, c) {
+      if (f.address === c.address || f.monitor !== c.monitor) return false
+      if (f.pinned !== c.pinned) return f.pinned
+      if (!f.pinned && f.workspace.name !== c.workspace.name) return false
+      return !c.floating || stacking[f.address] > stacking[c.address]
     }
 
     var seen = {}
     var out = []
+    var covers = {}
+    var floatBoxes = []
     for (var c of data.clients) {
       if (!c.grouped || c.grouped.length === 0 || !c.visible || !c.mapped || c.hidden) continue
       var key = c.grouped.join(",")
@@ -157,18 +217,18 @@ ShellRoot {
       if (!mon) continue
       var special = mon.specialWorkspace && mon.specialWorkspace.name ? mon.specialWorkspace.name : ""
       var onSpecial = special !== "" && c.workspace.name === special
-      var onActive = special === "" && c.workspace.id === mon.activeWorkspace.id
+      var onActive = special === "" && c.workspace.name === mon.activeWorkspace.name
       if (!onSpecial && !onActive) continue
 
       var layer = (onSpecial || c.floating) ? "top" : "bottom"
       // A fullscreen window on this workspace either covers the group or is
       // the group (Hyprland hides the bar then): draw nothing.
-      if (fullscreenWs[c.workspace.id]) continue
+      if (fullscreenWs[c.workspace.name]) continue
 
-      var b = (data.borders && data.borders[c.address] !== undefined) ? data.borders[c.address] : 0
-      var boxX = c.at[0] - b - mon.x
-      var boxY = c.at[1] - b - extents - mon.y
-      var boxW = c.size[0] + 2 * b
+      var box = outerBox(c)
+      var boxX = box.x - mon.x
+      var boxY = box.y - mon.y
+      var boxW = box.w
       var top = boxY + o.gapsOut * o.keepUpperGap
       var bottom = boxY + extents - o.gapsOut
 
@@ -182,10 +242,33 @@ ShellRoot {
                     current: addr === c.address })
       }
 
-      out.push({ monitor: mon.name, layer: layer, x: boxX, y: top + settings.yOffset,
-                 w: boxW, h: Math.max(1, bottom - top), gapsIn: o.gapsIn,
-                 focused: focused, tabs: tabs })
+      var group = { key: key, monitor: mon.name, layer: layer, x: boxX, y: top + settings.yOffset,
+                    w: boxW, h: Math.max(1, bottom - top), gapsIn: o.gapsIn,
+                    focused: focused, tabs: tabs }
+      out.push(group)
+
+      // The top layer is above every window, so cut out what windows stacked
+      // above this group should cover.
+      if (layer !== "top") continue
+      if (c.floating) floatBoxes.push(box)
+      var cuts = []
+      for (var f of floats) {
+        if (!isAbove(f, c)) continue
+        var fb = outerBox(f)
+        floatBoxes.push(fb)
+        var cut = { x: fb.x - mon.x - group.x, y: fb.y - mon.y - group.y, w: fb.w, h: fb.h, r: fb.r }
+        if (cut.x < group.w && cut.x + cut.w > 0 && cut.y < group.h && cut.y + cut.h > 0) cuts.push(cut)
+      }
+      if (cuts.length > 0) covers[key] = cuts
     }
+
+    var floatsJson = JSON.stringify(floatBoxes)
+    if (floatsJson !== root.lastFloatsJson) {
+      root.lastFloatsJson = floatsJson
+      if (floatBoxes.length > 0) { root.floatsMoving = true; floatsSettled.restart() }
+    }
+
+    if (JSON.stringify(covers) !== JSON.stringify(root.covers)) root.covers = covers
 
     var json = JSON.stringify(out)
     if (json !== root.lastGroupsJson) {
@@ -322,6 +405,37 @@ ShellRoot {
               y: modelData.y
               width: modelData.w
               height: modelData.h
+
+              // Cut out the areas covered by windows above this group.
+              readonly property var covers: root.covers[modelData.key] || []
+              layer.enabled: covers.length > 0
+              layer.effect: MultiEffect {
+                maskEnabled: true
+                maskInverted: true
+                maskThresholdMin: 0.5
+                maskSpreadAtMin: 1
+                maskSource: coverMask
+              }
+
+              Item {
+                id: coverMask
+                anchors.fill: parent
+                visible: false
+                layer.enabled: groupItem.covers.length > 0
+
+                Repeater {
+                  model: groupItem.covers
+                  Rectangle {
+                    required property var modelData
+                    x: modelData.x
+                    y: modelData.y
+                    width: modelData.w
+                    height: modelData.h
+                    radius: modelData.r
+                    color: "black"
+                  }
+                }
+              }
 
               readonly property int count: modelData.tabs.length
               readonly property real tabWidth: (width - modelData.gapsIn * (count - 1)) / Math.max(1, count)
