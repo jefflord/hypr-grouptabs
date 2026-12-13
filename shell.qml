@@ -19,16 +19,17 @@ ShellRoot {
   id: root
 
   readonly property string repoDir: Quickshell.shellDir
-  readonly property string snapshotScript: repoDir + "/scripts/snapshot.sh"
 
   // Groups currently on screen, each:
-  // { key, monitor, layer: "top"|"bottom", x, y, w, h, gapsIn, focused,
+  // { key, monitor, layer: "top"|"bottom", gapsIn, focused,
   //   tabs: [{ address, title, cls, current }] }
   property var groups: []
 
-  // Parts of top-layer groups that windows above them cover, by group key:
-  // { key: [{ x, y, w, h, r }] }, relative to the group's tab strip. Kept apart
-  // from `groups` so dragging a window over the tabs doesn't rebuild them.
+  // Where each group's tab strip is, by group key: { key: { x, y, w, h } }, and
+  // the parts of top-layer strips that windows above them cover, relative to the
+  // strip: { key: [{ x, y, w, h, r }] }. Both are kept apart from `groups` so
+  // moving windows doesn't rebuild the tabs.
+  property var strips: ({})
   property var covers: ({})
 
   // ---- Settings (settings.json, hot-reloaded) ----------------------------
@@ -71,27 +72,158 @@ ShellRoot {
 
   // ---- Reading Hyprland state ---------------------------------------------
 
-  property bool snapshotQueued: false
+  // Everything comes straight from Hyprland's request socket, without starting
+  // any programs, so it's cheap enough to follow a window being dragged.
+  //
+  // Hyprland closes the connection after each request, so requests run one at a
+  // time, and each is a batch ending in a short extra command: its separator
+  // marks the end of the last real reply. Closing from this side at that point
+  // avoids a warning per request.
+  readonly property string replySeparator: "\n\n\n"
+  property var requestQueue: []
+  property var request: null   // { commands, replies, done }
 
-  Process {
-    id: snapshot
-    command: ["bash", root.snapshotScript]
-    stdout: StdioCollector { id: snapshotOut }
-    onExited: (code, status) => {
-      if (code !== 0) return
-      try { root.applySnapshot(snapshotOut.text) } catch (e) { console.warn("hypr-grouptabs:", e, e.stack) }
-    }
-    onRunningChanged: {
-      if (!running && root.snapshotQueued) {
-        root.snapshotQueued = false
-        running = true
-      }
-    }
+  function send(commands, done) {
+    requestQueue.push({ commands: commands, replies: [], done: done })
+    startNextRequest()
   }
 
+  function startNextRequest() {
+    if (request || socket.connected || requestQueue.length === 0) return
+    request = requestQueue.shift()
+    requestTimeout.restart()
+    socket.connected = true
+  }
+
+  function finishRequest(ok) {
+    var finished = request
+    if (!finished) return
+    request = null
+    requestTimeout.stop()
+    socket.connected = false
+    try { finished.done(ok ? finished.replies : null) }
+    catch (e) { console.warn("hypr-grouptabs:", e, e.stack) }
+    Qt.callLater(startNextRequest)
+  }
+
+  Socket {
+    id: socket
+    path: Hyprland.requestSocketPath
+    parser: SplitParser {
+      splitMarker: root.replySeparator
+      onRead: data => {
+        if (!root.request) return
+        root.request.replies.push(data)
+        if (root.request.replies.length === root.request.commands.length) root.finishRequest(true)
+      }
+    }
+    onConnectedChanged: {
+      if (connected && root.request) {
+        write("[[BATCH]]" + root.request.commands.concat("j/submap").join(";"))
+        flush()
+      } else if (!connected) {
+        if (root.request) root.finishRequest(false)
+        else root.startNextRequest()
+      }
+    }
+    onError: root.finishRequest(false)
+  }
+
+  Timer {
+    id: requestTimeout
+    interval: 1000
+    onTriggered: root.finishRequest(false)
+  }
+
+  // Errors, such as options of a plugin that isn't loaded, aren't JSON.
+  function parseReply(text) {
+    try { return JSON.parse(text) } catch (e) { return null }
+  }
+
+  readonly property var optionNames: ({
+    gapsIn: "group:groupbar:gaps_in",
+    gapsOut: "group:groupbar:gaps_out",
+    keepUpperGap: "group:groupbar:keep_upper_gap",
+    indicatorHeight: "group:groupbar:indicator_height",
+    indicatorGap: "group:groupbar:indicator_gap",
+    height: "group:groupbar:height",
+    gradients: "group:groupbar:gradients",
+    renderTitles: "group:groupbar:render_titles",
+    stacked: "group:groupbar:stacked",
+    enabled: "group:groupbar:enabled",
+    // Title bars from the hyprbars plugin (Omarchy ships a version of it).
+    titlebars: "plugin:hyprbars:enabled",
+    titlebarHeight: "plugin:hyprbars:bar_height",
+    titlebarTag: "plugin:hyprbars:workspace_tag"
+  })
+
+  function optionValue(reply) {
+    if (!reply) return 0
+    if (reply.bool !== undefined) return reply.bool ? 1 : 0
+    return reply.int ?? reply.float ?? reply.str ?? 0
+  }
+
+  // The last full read: { clients, monitors, options, frames }, where frames is
+  // { address: { border, rounding } } for visible grouped or floating windows.
+  property var desktop: null
+  property string lastClientsReply: ""
+
+  function needsFrame(c) { return c.visible && (c.grouped.length > 0 || c.floating) }
+
+  // Full read: on every relevant event and on the safety poll.
+  property bool refreshing: false
+  property bool refreshQueued: false
+
   function refresh() {
-    if (snapshot.running) snapshotQueued = true
-    else snapshot.running = true
+    if (refreshing) { refreshQueued = true; return }
+    refreshing = true
+    var names = Object.keys(optionNames)
+    send(["j/clients", "j/monitors"].concat(names.map(n => "j/getoption " + optionNames[n])), replies => {
+      var clients = replies && parseReply(replies[0])
+      var monitors = replies && parseReply(replies[1])
+      if (!clients || !monitors) { refreshDone(); return }
+      var options = {}
+      names.forEach((n, i) => options[n] = optionValue(parseReply(replies[i + 2])))
+
+      // Window rules can change a window's border and rounding, so ask for them
+      // per window instead of reading the global options.
+      var addresses = clients.filter(needsFrame).map(c => c.address)
+      var finish = props => {
+        var frames = {}
+        addresses.forEach((a, i) => {
+          var border = props && parseReply(props[i * 2])
+          var rounding = props && parseReply(props[i * 2 + 1])
+          frames[a] = { border: border?.border_size ?? 0, rounding: rounding?.rounding ?? 0 }
+        })
+        lastClientsReply = replies[0]
+        desktop = { clients: clients, monitors: monitors, options: options, frames: frames }
+        try { layoutGroups() } finally { refreshDone() }
+      }
+      if (addresses.length === 0) { finish([]); return }
+      var commands = []
+      for (var a of addresses) commands.push("j/getprop address:" + a + " border_size",
+                                             "j/getprop address:" + a + " rounding")
+      send(commands, props => { if (props) finish(props); else refreshDone() })
+    })
+  }
+
+  function refreshDone() {
+    refreshing = false
+    if (refreshQueued) { refreshQueued = false; refresh() }
+  }
+
+  // Quick read: window positions only, to follow a drag.
+  function track() {
+    if (request || refreshing || requestQueue.length > 0 || !desktop) return
+    send(["j/clients"], replies => {
+      if (!replies || replies[0] === lastClientsReply) return
+      var clients = parseReply(replies[0])
+      if (!clients) return
+      lastClientsReply = replies[0]
+      if (clients.some(c => needsFrame(c) && !desktop.frames[c.address])) { refresh(); return }
+      desktop.clients = clients
+      layoutGroups()
+    })
   }
 
   // Hyprland events: refresh now, then a couple more times while windows
@@ -119,24 +251,32 @@ ShellRoot {
     }
   }
 
-  // True while a floating window moves near top-layer tabs, so the cutouts
-  // below can follow it. Dragging emits no events.
-  property bool floatsMoving: false
-  property string lastFloatsJson: ""
+  // Safety poll: tiled resizes don't emit events. Faster while groups are on
+  // screen.
   Timer {
-    id: floatsSettled
-    interval: 1000
-    onTriggered: root.floatsMoving = false
-  }
-
-  // Safety poll: tiled resizes and drags don't emit events. Fast while groups
-  // are on screen, faster while a window is dragged, slow otherwise.
-  Timer {
-    interval: root.groups.length === 0 ? 3000
-            : root.floatsMoving ? 33 : Math.max(100, settings.pollMs)
+    interval: root.groups.length > 0 ? Math.max(100, settings.pollMs) : 3000
     repeat: true
     running: true
     onTriggered: root.refresh()
+  }
+
+  // Drags don't emit events either, and a floating window dragged over top-layer
+  // tabs has to cover them right away. So while such a window is on screen (or a
+  // floating group, whose tabs move with it), check positions often enough to
+  // notice a drag, and every frame while something moves.
+  property bool tracking: false
+  property bool moving: false
+  property string lastFloats: ""
+  Timer {
+    interval: root.moving ? 16 : 50
+    repeat: true
+    running: root.tracking
+    onTriggered: root.track()
+  }
+  Timer {
+    id: movingStopped
+    interval: 1000
+    onTriggered: root.moving = false
   }
 
   Component.onCompleted: refresh()
@@ -157,14 +297,16 @@ ShellRoot {
     return o.titlebarHeight
   }
 
-  function applySnapshot(text) {
-
-    var data
-    try { data = JSON.parse(text) } catch (e) { return }
-    if (!data || !data.clients) return
-
-    var o = data.options || {}
-    if (!o.enabled || o.stacked) { root.groups = []; root.covers = {}; root.lastGroupsJson = ""; return }
+  // Works out groups, strips and covers from `desktop`.
+  function layoutGroups() {
+    var data = root.desktop
+    var o = data.options
+    if (!o.enabled || o.stacked) {
+      root.groups = []
+      root.lastGroupsJson = ""
+      root.tracking = false
+      return
+    }
 
     var extents = o.gapsOut * (1 + o.keepUpperGap) + o.indicatorHeight + o.indicatorGap
                   + ((o.gradients || o.renderTitles) ? o.height : 0)
@@ -174,8 +316,9 @@ ShellRoot {
 
     // A window's outer box: border, title bar and (if grouped) tab strip.
     function outerBox(c) {
-      var b = (data.borders && data.borders[c.address]) || 0
-      var rounding = (data.roundings && data.roundings[c.address]) || 0
+      var frame = data.frames[c.address] || { border: 0, rounding: 0 }
+      var b = frame.border
+      var rounding = frame.rounding
       var above = b + root.titlebarHeight(c, o) + (c.grouped.length > 0 ? extents : 0)
       return { x: c.at[0] - b, y: c.at[1] - above,
                w: c.size[0] + 2 * b, h: c.size[1] + above + b,
@@ -205,6 +348,7 @@ ShellRoot {
 
     var seen = {}
     var out = []
+    var strips = {}
     var covers = {}
     var floatBoxes = []
     for (var c of data.clients) {
@@ -242,10 +386,10 @@ ShellRoot {
                     current: addr === c.address })
       }
 
-      var group = { key: key, monitor: mon.name, layer: layer, x: boxX, y: top + settings.yOffset,
-                    w: boxW, h: Math.max(1, bottom - top), gapsIn: o.gapsIn,
-                    focused: focused, tabs: tabs }
-      out.push(group)
+      out.push({ key: key, monitor: mon.name, layer: layer, gapsIn: o.gapsIn,
+                 focused: focused, tabs: tabs })
+      var strip = { x: boxX, y: top + settings.yOffset, w: boxW, h: Math.max(1, bottom - top) }
+      strips[key] = strip
 
       // The top layer is above every window, so cut out what windows stacked
       // above this group should cover.
@@ -256,18 +400,21 @@ ShellRoot {
         if (!isAbove(f, c)) continue
         var fb = outerBox(f)
         floatBoxes.push(fb)
-        var cut = { x: fb.x - mon.x - group.x, y: fb.y - mon.y - group.y, w: fb.w, h: fb.h, r: fb.r }
-        if (cut.x < group.w && cut.x + cut.w > 0 && cut.y < group.h && cut.y + cut.h > 0) cuts.push(cut)
+        var cut = { x: fb.x - mon.x - strip.x, y: fb.y - mon.y - strip.y, w: fb.w, h: fb.h, r: fb.r }
+        if (cut.x < strip.w && cut.x + cut.w > 0 && cut.y < strip.h && cut.y + cut.h > 0) cuts.push(cut)
       }
       if (cuts.length > 0) covers[key] = cuts
     }
 
+    root.tracking = floatBoxes.length > 0
     var floatsJson = JSON.stringify(floatBoxes)
-    if (floatsJson !== root.lastFloatsJson) {
-      root.lastFloatsJson = floatsJson
-      if (floatBoxes.length > 0) { root.floatsMoving = true; floatsSettled.restart() }
+    if (floatsJson !== root.lastFloats) {
+      root.lastFloats = floatsJson
+      root.moving = root.tracking
+      if (root.moving) movingStopped.restart()
     }
 
+    if (JSON.stringify(strips) !== JSON.stringify(root.strips)) root.strips = strips
     if (JSON.stringify(covers) !== JSON.stringify(root.covers)) root.covers = covers
 
     var json = JSON.stringify(out)
@@ -401,10 +548,11 @@ ShellRoot {
             Item {
               id: groupItem
               required property var modelData
-              x: modelData.x
-              y: modelData.y
-              width: modelData.w
-              height: modelData.h
+              readonly property var strip: root.strips[modelData.key] || { x: 0, y: 0, w: 0, h: 0 }
+              x: strip.x
+              y: strip.y
+              width: strip.w
+              height: strip.h
 
               // Cut out the areas covered by windows above this group.
               readonly property var covers: root.covers[modelData.key] || []

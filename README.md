@@ -36,16 +36,23 @@ you can't tell which window is on top. This overlay fixes that:
      on the **top** layer. That layer is above every window, so the overlay
      cuts out the parts that floating windows stacked above the group cover.
    - The overlay never takes input (`mask: Region {}`).
-3. `scripts/snapshot.sh` reads `clients`, `monitors`, `getoption` and `getprop`
-   from `hyprctl` in two batches.
-   The current tab is the group member Hyprland reports as `visible: true`.
-   It runs on every Hyprland event, a few more times right after (windows
-   animate), and every `pollMs` while groups are on screen, because Hyprland
-   sends no event when a tiled window is resized. While a floating window is
-   dragged near tabs on the top layer, it runs about 20-30 times a second.
+3. `shell.qml` reads windows, monitors and options straight from Hyprland's
+   request socket, without starting any programs. The current tab is the group
+   member Hyprland reports as `visible: true`.
 4. `scripts/icon-index.sh` indexes hicolor and pixmap icons, which Quickshell's
    themed lookup can miss (Omarchy web app icons live in
    `~/.local/share/icons/hicolor`).
+
+How often it checks, because Hyprland sends no event when a tiled window is
+resized or a floating one is dragged:
+
+| On screen | Checks |
+|-----------|--------|
+| Anything | On every Hyprland event, and a few more times right after (windows animate) |
+| No groups | Every 3 seconds |
+| Groups | Every `pollMs` (400 ms) |
+| A floating group, or a scratchpad group with a floating window | Also every 50 ms, positions only |
+| The same, while one of those moves | Also every 16 ms, until a second after it stops |
 
 Tab geometry mirrors Hyprland's `CHyprGroupBarDecoration::draw`: the bar box
 spans the window plus its border, and tab *i* starts at
@@ -55,7 +62,7 @@ spans the window plus its border, and tab *i* starts at
 
 - Hyprland with a Lua config (built on 0.57)
 - [Quickshell](https://quickshell.org) (`qs`, built on 0.3)
-- `bash`, `jq`, and `gawk` as `awk` (other awks can't run the icon index)
+- `bash`, and `gawk` as `awk` (other awks can't run the icon index)
 
 Only tested on Omarchy. Nothing in the overlay depends on it, but other setups
 are untested.
@@ -145,7 +152,7 @@ Hyprland's own tab bar comes back.
 - Stacked group bars (`group:groupbar:stacked`) aren't supported; the overlay
   draws nothing then.
 - When you drag a floating window over the tabs of a floating or scratchpad
-  group, the cutout trails slightly behind it.
+  group, the cutout trails about two frames behind it.
 - Hyprland doesn't report which windows have a hyprbars title bar, so the
   overlay works it out from Omarchy's rules. If your rules differ, set
   `noTitlebarClasses`; otherwise cutouts and floating groups' tabs can be off by
