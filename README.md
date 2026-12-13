@@ -32,9 +32,14 @@ you can't tell which window is on top. This overlay fixes that:
    - Tiled groups are drawn on the **bottom** layer, under all windows. They
      show through Hyprland's transparent strip, and floating windows still
      cover them correctly.
-   - Floating groups and groups on a special workspace (scratchpad) are drawn
-     on the **top** layer. That layer is above every window, so the overlay
-     cuts out the parts that floating windows stacked above the group cover.
+   - Tiled groups on a special workspace (scratchpad) are drawn in a see-through
+     **window** on that workspace, kept below its floating windows, so those
+     cover the tabs too. A layer can't do this: it's either below or above the
+     whole workspace. The window rule in `hypr/grouptabs.lua` makes the window
+     ignore clicks and focus.
+   - Floating groups are drawn on the **top** layer. That layer is above every
+     window, so the overlay cuts out the parts that floating windows stacked
+     above the group cover.
    - The overlay never takes input (`mask: Region {}`).
 3. `shell.qml` reads windows, monitors and options straight from Hyprland's
    request socket, without starting any programs. The current tab is the group
@@ -51,8 +56,8 @@ resized or a floating one is dragged:
 | Anything | On every Hyprland event, and a few more times right after (windows animate) |
 | No groups | Every 3 seconds |
 | Groups | Every `pollMs` (400 ms) |
-| A floating group, or a scratchpad group with a floating window | Also every 50 ms, positions only |
-| The same, while one of those moves | Also every 8 ms, until a second after it stops |
+| A floating group | Also every 50 ms, positions only |
+| A floating group, while it or a window above it moves | Also every 8 ms, until a second after it stops |
 
 Tab geometry mirrors Hyprland's `CHyprGroupBarDecoration::draw`: the bar box
 spans the window plus its border, and tab *i* starts at
@@ -115,6 +120,9 @@ To restart it later:
 pkill -f "^qs -p $HOME/Projects/hypr-grouptabs"; setsid qs -p ~/Projects/hypr-grouptabs >/dev/null 2>&1 &
 ```
 
+After updating, run `hyprctl reload` and restart the overlay, since
+`hypr/grouptabs.lua` may have changed too.
+
 ## Customize
 
 Edit `settings.json`; it hot-reloads. Colors are `#AARRGGBB` or `#RRGGBB`.
@@ -147,11 +155,16 @@ Hyprland's own tab bar comes back.
 
 - If the overlay isn't running, the group bar area is empty (Hyprland's bar is
   invisible). Restart the overlay, or remove the lines from install step 2.
+- Scratchpad tabs are drawn in a window of class `hypr-grouptabs`, one per
+  scratchpad with tiled groups, so window switchers that list every window show
+  it. Omarchy's dock doesn't.
+- On a scratchpad, a menu that opens from a tiled window over another group's
+  tabs appears behind those tabs.
 - Tabs jump to their new position when a window moves instead of animating with
   it, and don't slide with workspace-switch animations.
 - Stacked group bars (`group:groupbar:stacked`) aren't supported; the overlay
   draws nothing then.
-- When you drag a floating window over the tabs of a floating or scratchpad
+- When you drag a floating window over the tabs of a floating
   group, a small gap opens in the tabs around it, and closes when it stops. The
   overlay draws about two frames behind the window, and the gap keeps the tabs
   from showing on top of it. They still can for a moment when a drag starts or

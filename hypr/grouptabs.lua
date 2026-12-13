@@ -35,3 +35,27 @@ hl.config({
     },
   },
 })
+
+-- Tabs on special workspaces (scratchpads) are drawn in a see-through window, so
+-- that Hyprland stacks them under floating windows. It must ignore clicks and
+-- focus and look like nothing. It opens on a hidden workspace of its own, and
+-- the overlay then moves it to the right one.
+hl.window_rule({
+  name = "hypr-grouptabs",
+  match = { class = "^hypr-grouptabs$" },
+  workspace = "special:hypr-grouptabs silent",
+  float = true,
+  size = "monitor_w monitor_h",
+  move = "0 0",
+  no_focus = true,
+  no_initial_focus = true,
+  no_anim = true,
+  no_blur = true,
+  no_dim = true,
+  no_shadow = true,
+  decorate = false,
+  border_size = 0,
+  rounding = 0,
+  opacity = "1.0 override 1.0 override",
+  suppress_event = "fullscreen maximize activate activatefocus",
+})

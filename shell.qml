@@ -1,4 +1,5 @@
 //@ pragma UseQApplication
+//@ pragma AppId hypr-grouptabs
 // hypr-grouptabs: draws Hyprland group tabs with app icons and a dot on the
 // current tab, including in groups that don't have focus.
 //
@@ -21,7 +22,7 @@ ShellRoot {
   readonly property string repoDir: Quickshell.shellDir
 
   // Groups currently on screen, each:
-  // { key, monitor, layer: "top"|"bottom", gapsIn, focused,
+  // { key, monitor, workspace, layer: "top"|"bottom"|"special", gapsIn, focused,
   //   tabs: [{ address, title, cls, current }] }
   property var groups: []
 
@@ -31,6 +32,18 @@ ShellRoot {
   // moving windows doesn't rebuild the tabs.
   property var strips: ({})
   property var covers: ({})
+
+  // Special workspaces (scratchpads) with tiled groups, open or not, and the
+  // area of the monitor each is on: { name: { x, y, w, h } }.
+  property var specialWorkspaces: []
+  property var specialAreas: ({})
+
+  // Whether any group is on screen now.
+  property bool groupsShown: false
+
+  // Class and title prefix of this overlay's own windows (see "Drawing").
+  readonly property string ownClass: "hypr-grouptabs"
+  readonly property string ownTitle: "hypr-grouptabs:"
 
   // ---- Settings (settings.json, hot-reloaded) ----------------------------
 
@@ -168,7 +181,7 @@ ShellRoot {
   property var desktop: null
   property string lastClientsReply: ""
 
-  function needsFrame(c) { return c.visible && (c.grouped.length > 0 || c.floating) }
+  function needsFrame(c) { return c.class !== ownClass && c.visible && (c.grouped.length > 0 || c.floating) }
 
   // Full read: on every relevant event and on the safety poll.
   property bool refreshing: false
@@ -258,7 +271,7 @@ ShellRoot {
   // Safety poll: tiled resizes don't emit events. Faster while groups are on
   // screen.
   Timer {
-    interval: root.groups.length > 0 ? Math.max(100, settings.pollMs) : 3000
+    interval: root.groupsShown ? Math.max(100, settings.pollMs) : 3000
     repeat: true
     running: true
     onTriggered: root.refresh()
@@ -331,13 +344,40 @@ ShellRoot {
     return o.titlebarHeight
   }
 
+  // Keeps the windows that draw scratchpad tabs where they belong: on their
+  // workspace, filling the monitor, and below all other floating windows.
+  function placeOwnWindows(clients) {
+    clients.forEach((c, i) => {
+      if (c.class !== ownClass || c.title.indexOf(ownTitle) !== 0) return
+      var workspace = c.title.slice(ownTitle.length)
+      var area = specialAreas[workspace]
+      if (!area) return
+      var target = "window = \"address:" + c.address + "\""
+      if (c.workspace.name !== workspace) {
+        Hyprland.dispatch("hl.dsp.window.move({ workspace = " + JSON.stringify(workspace)
+                          + ", follow = false, " + target + " })")
+        refresh()
+        return
+      }
+      if (c.size[0] !== area.w || c.size[1] !== area.h)
+        Hyprland.dispatch("hl.dsp.window.resize({ x = " + area.w + ", y = " + area.h + ", " + target + " })")
+      if (c.at[0] !== area.x || c.at[1] !== area.y)
+        Hyprland.dispatch("hl.dsp.window.move({ x = " + area.x + ", y = " + area.y + ", " + target + " })")
+      if (clients.some((f, j) => j < i && f.floating && f.workspace.name === workspace))
+        Hyprland.dispatch("hl.dsp.window.alter_zorder({ mode = \"bottom\", " + target + " })")
+    })
+  }
+
   // Works out groups, strips and covers from `desktop`.
   function layoutGroups() {
-    var data = root.desktop
-    var o = data.options
+    var o = root.desktop.options
+    var data = { monitors: root.desktop.monitors, frames: root.desktop.frames,
+                 clients: root.desktop.clients.filter(c => c.class !== root.ownClass) }
     if (!o.enabled || o.stacked) {
       root.groups = []
       root.lastGroupsJson = ""
+      root.specialWorkspaces = []
+      root.groupsShown = false
       root.tracking = false
       return
     }
@@ -389,6 +429,8 @@ ShellRoot {
     var out = []
     var strips = {}
     var covers = {}
+    var specialAreas = {}
+    var shown = false
     var floatBoxes = []
     for (var c of data.clients) {
       if (!c.grouped || c.grouped.length === 0 || !c.visible || !c.mapped || c.hidden) continue
@@ -401,9 +443,13 @@ ShellRoot {
       var special = mon.specialWorkspace && mon.specialWorkspace.name ? mon.specialWorkspace.name : ""
       var onSpecial = special !== "" && c.workspace.name === special
       var onActive = special === "" && c.workspace.name === mon.activeWorkspace.name
-      if (!onSpecial && !onActive) continue
+      // Scratchpad tabs are part of their workspace, so keep them ready while
+      // it's closed: then they open and close with it.
+      var inSpecial = c.workspace.name.indexOf("special:") === 0 && !c.floating
+      if (onSpecial || onActive) shown = true
+      else if (!inSpecial) continue
 
-      var layer = (onSpecial || c.floating) ? "top" : "bottom"
+      var layer = c.floating ? "top" : inSpecial ? "special" : "bottom"
       // A fullscreen window on this workspace either covers the group or is
       // the group (Hyprland hides the bar then): draw nothing.
       if (fullscreenWs[c.workspace.name]) continue
@@ -425,7 +471,16 @@ ShellRoot {
                     current: addr === c.address })
       }
 
-      out.push({ key: key, monitor: mon.name, layer: layer, gapsIn: o.gapsIn,
+      if (layer === "special") {
+        var turned = mon.transform % 2 === 1
+        specialAreas[c.workspace.name] = {
+          x: mon.x, y: mon.y,
+          w: Math.round((turned ? mon.height : mon.width) / mon.scale),
+          h: Math.round((turned ? mon.width : mon.height) / mon.scale)
+        }
+      }
+
+      out.push({ key: key, monitor: mon.name, workspace: c.workspace.name, layer: layer, gapsIn: o.gapsIn,
                  focused: focused, tabs: tabs })
       var strip = { x: boxX, y: top + settings.yOffset, w: boxW, h: Math.max(1, bottom - top) }
       strips[key] = strip
@@ -446,6 +501,12 @@ ShellRoot {
       }
       if (cuts.length > 0) covers[key] = cuts
     }
+
+    root.groupsShown = shown
+    if (JSON.stringify(specialAreas) !== JSON.stringify(root.specialAreas)) root.specialAreas = specialAreas
+    var specials = Object.keys(specialAreas).sort()
+    if (specials.join() !== root.specialWorkspaces.join()) root.specialWorkspaces = specials
+    root.placeOwnWindows(root.desktop.clients)
 
     root.tracking = floatBoxes.length > 0
     var floatsJson = JSON.stringify(floatBoxes)
@@ -554,9 +615,175 @@ ShellRoot {
 
   // ---- Drawing --------------------------------------------------------------
 
-  // Two click-through layers per monitor: tiled groups go under windows (they
-  // show through Hyprland's transparent bar strip, and floating windows still
-  // cover them correctly); floating and special-workspace groups go on top.
+  // One group's tabs.
+  Component {
+    id: groupTabs
+
+    Item {
+      id: groupItem
+      required property var modelData
+      readonly property var strip: root.strips[modelData.key] || { x: 0, y: 0, w: 0, h: 0 }
+      x: strip.x
+      y: strip.y
+      width: strip.w
+      height: strip.h
+
+      // Cut out the areas covered by windows above this group.
+      readonly property var covers: root.covers[modelData.key] || []
+      layer.enabled: covers.length > 0
+      layer.effect: MultiEffect {
+        maskEnabled: true
+        maskInverted: true
+        maskThresholdMin: 0.5
+        maskSpreadAtMin: 1
+        maskSource: coverMask
+      }
+
+      Item {
+        id: coverMask
+        anchors.fill: parent
+        visible: false
+        layer.enabled: groupItem.covers.length > 0
+
+        Repeater {
+          model: groupItem.covers
+          Rectangle {
+            required property var modelData
+            x: modelData.x
+            y: modelData.y
+            width: modelData.w
+            height: modelData.h
+            radius: modelData.r
+            color: "black"
+          }
+        }
+      }
+
+      readonly property int count: modelData.tabs.length
+      readonly property real tabWidth: (width - modelData.gapsIn * (count - 1)) / Math.max(1, count)
+
+      Repeater {
+        model: groupItem.modelData.tabs
+
+        Rectangle {
+          id: tab
+          required property var modelData
+          required property int index
+          readonly property bool current: modelData.current
+          readonly property bool focusedTab: current && groupItem.modelData.focused
+
+          x: Math.round(index * (groupItem.tabWidth + groupItem.modelData.gapsIn))
+          width: Math.round(groupItem.tabWidth)
+          height: groupItem.height
+          radius: settings.radius
+          color: focusedTab ? settings.focusedTabColor : current ? settings.currentTabColor : settings.tabColor
+          border.width: current ? 1 : 0
+          border.color: focusedTab ? settings.focusedTabBorderColor : settings.currentTabBorderColor
+
+          // Underline marker on the current tab.
+          Rectangle {
+            visible: tab.current && settings.underlineHeight > 0
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: settings.radius
+            anchors.rightMargin: settings.radius
+            height: settings.underlineHeight
+            radius: height / 2
+            color: tab.focusedTab ? settings.focusedTabBorderColor : settings.currentTabBorderColor
+          }
+
+          Row {
+            id: content
+            anchors.centerIn: parent
+            width: Math.min(implicitWidth, parent.width - 16)
+            spacing: 6
+
+            Rectangle {
+              visible: settings.showDot && tab.current
+              anchors.verticalCenter: parent.verticalCenter
+              width: settings.dotSize
+              height: settings.dotSize
+              radius: settings.dotSize / 2
+              color: tab.focusedTab ? settings.focusedDotColor : settings.currentDotColor
+            }
+
+            Image {
+              id: icon
+              visible: settings.showIcons && status === Image.Ready
+              anchors.verticalCenter: parent.verticalCenter
+              width: settings.iconSize
+              height: settings.iconSize
+              sourceSize: Qt.size(settings.iconSize * 2, settings.iconSize * 2)
+              fillMode: Image.PreserveAspectFit
+              smooth: true
+              asynchronous: true
+              source: settings.showIcons && root.iconSerial >= 0 ? root.iconFor(tab.modelData.cls, tab.modelData.title) : ""
+            }
+
+            Text {
+              id: label
+              anchors.verticalCenter: parent.verticalCenter
+              text: tab.modelData.title
+              color: tab.focusedTab ? settings.focusedTabTextColor
+                   : tab.current ? settings.currentTabTextColor : settings.tabTextColor
+              font.pixelSize: settings.fontSize + 2
+              font.family: settings.fontFamily !== "" ? settings.fontFamily : Qt.application.font.family
+              font.bold: tab.current
+              elide: Text.ElideRight
+              width: Math.min(implicitWidth,
+                              tab.width - 16
+                              - (settings.showDot && tab.current ? settings.dotSize + 6 : 0)
+                              - (icon.visible ? settings.iconSize + 6 : 0))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Where the tabs go depends on what has to be able to cover them:
+  //
+  // - Tiled groups on normal workspaces: the bottom layer, under all windows.
+  //   They show through Hyprland's transparent bar strip.
+  // - Tiled groups on special workspaces (scratchpads): a see-through window on
+  //   that workspace, kept below its other floating windows. Layers can't do
+  //   this, as they're either below or above the whole workspace. The window
+  //   rule in hypr/grouptabs.lua makes it ignore clicks and focus.
+  // - Floating groups: the top layer, with what covers them cut out.
+  //
+  // Hyprland does the stacking for all but floating groups.
+  Variants {
+    model: root.specialWorkspaces
+
+    FloatingWindow {
+      id: specialWin
+      required property string modelData
+      readonly property var area: root.specialAreas[modelData] || { x: 0, y: 0, w: 1, h: 1 }
+      title: root.ownTitle + modelData
+      color: "transparent"
+      implicitWidth: area.w
+      implicitHeight: area.h
+      mask: Region {}
+
+      // Closed from outside, such as by a "close all windows" shortcut.
+      onClosed: reopen.start()
+      Timer {
+        id: reopen
+        interval: 500
+        onTriggered: {
+          specialWin.visible = false
+          specialWin.visible = true
+        }
+      }
+
+      Repeater {
+        model: root.groups.filter(g => g.layer === "special" && g.workspace === specialWin.modelData)
+        delegate: groupTabs
+      }
+    }
+  }
+
   Variants {
     model: Quickshell.screens
 
@@ -585,128 +812,7 @@ ShellRoot {
 
           Repeater {
             model: layerWin.myGroups
-
-            Item {
-              id: groupItem
-              required property var modelData
-              readonly property var strip: root.strips[modelData.key] || { x: 0, y: 0, w: 0, h: 0 }
-              x: strip.x
-              y: strip.y
-              width: strip.w
-              height: strip.h
-
-              // Cut out the areas covered by windows above this group.
-              readonly property var covers: root.covers[modelData.key] || []
-              layer.enabled: covers.length > 0
-              layer.effect: MultiEffect {
-                maskEnabled: true
-                maskInverted: true
-                maskThresholdMin: 0.5
-                maskSpreadAtMin: 1
-                maskSource: coverMask
-              }
-
-              Item {
-                id: coverMask
-                anchors.fill: parent
-                visible: false
-                layer.enabled: groupItem.covers.length > 0
-
-                Repeater {
-                  model: groupItem.covers
-                  Rectangle {
-                    required property var modelData
-                    x: modelData.x
-                    y: modelData.y
-                    width: modelData.w
-                    height: modelData.h
-                    radius: modelData.r
-                    color: "black"
-                  }
-                }
-              }
-
-              readonly property int count: modelData.tabs.length
-              readonly property real tabWidth: (width - modelData.gapsIn * (count - 1)) / Math.max(1, count)
-
-              Repeater {
-                model: groupItem.modelData.tabs
-
-                Rectangle {
-                  id: tab
-                  required property var modelData
-                  required property int index
-                  readonly property bool current: modelData.current
-                  readonly property bool focusedTab: current && groupItem.modelData.focused
-
-                  x: Math.round(index * (groupItem.tabWidth + groupItem.modelData.gapsIn))
-                  width: Math.round(groupItem.tabWidth)
-                  height: groupItem.height
-                  radius: settings.radius
-                  color: focusedTab ? settings.focusedTabColor : current ? settings.currentTabColor : settings.tabColor
-                  border.width: current ? 1 : 0
-                  border.color: focusedTab ? settings.focusedTabBorderColor : settings.currentTabBorderColor
-
-                  // Underline marker on the current tab.
-                  Rectangle {
-                    visible: tab.current && settings.underlineHeight > 0
-                    anchors.left: parent.left
-                    anchors.right: parent.right
-                    anchors.bottom: parent.bottom
-                    anchors.leftMargin: settings.radius
-                    anchors.rightMargin: settings.radius
-                    height: settings.underlineHeight
-                    radius: height / 2
-                    color: tab.focusedTab ? settings.focusedTabBorderColor : settings.currentTabBorderColor
-                  }
-
-                  Row {
-                    id: content
-                    anchors.centerIn: parent
-                    width: Math.min(implicitWidth, parent.width - 16)
-                    spacing: 6
-
-                    Rectangle {
-                      visible: settings.showDot && tab.current
-                      anchors.verticalCenter: parent.verticalCenter
-                      width: settings.dotSize
-                      height: settings.dotSize
-                      radius: settings.dotSize / 2
-                      color: tab.focusedTab ? settings.focusedDotColor : settings.currentDotColor
-                    }
-
-                    Image {
-                      id: icon
-                      visible: settings.showIcons && status === Image.Ready
-                      anchors.verticalCenter: parent.verticalCenter
-                      width: settings.iconSize
-                      height: settings.iconSize
-                      sourceSize: Qt.size(settings.iconSize * 2, settings.iconSize * 2)
-                      fillMode: Image.PreserveAspectFit
-                      smooth: true
-                      asynchronous: true
-                      source: settings.showIcons && root.iconSerial >= 0 ? root.iconFor(tab.modelData.cls, tab.modelData.title) : ""
-                    }
-
-                    Text {
-                      id: label
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: tab.modelData.title
-                      color: tab.focusedTab ? settings.focusedTabTextColor
-                           : tab.current ? settings.currentTabTextColor : settings.tabTextColor
-                      font.pixelSize: settings.fontSize + 2
-                      font.family: settings.fontFamily !== "" ? settings.fontFamily : Qt.application.font.family
-                      font.bold: tab.current
-                      elide: Text.ElideRight
-                      width: Math.min(implicitWidth,
-                                      tab.width - 16
-                                      - (settings.showDot && tab.current ? settings.dotSize + 6 : 0)
-                                      - (icon.visible ? settings.iconSize + 6 : 0))
-                    }
-                  }
-                }
-              }
-            }
+            delegate: groupTabs
           }
         }
       }
