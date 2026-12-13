@@ -13,6 +13,14 @@ you can't tell which window is on top. This overlay fixes that:
 - **Brighter style** (blue fill, orange dot) when the group itself is focused.
 - Solid tab backgrounds, so grouped windows stand out from single windows.
 
+**Group not focused:** the current tab still stands out.
+
+![Four group tabs with app icons; the current tab, btop, is purple with a light dot](assets/unfocused.png)
+
+**Group focused:** the current tab turns blue with an orange dot.
+
+![The same four tabs; the current tab, btop, is blue with an orange dot](assets/focused.png)
+
 ## How it works
 
 1. `hypr/grouptabs.lua` keeps Hyprland's group bar but makes it invisible: no
