@@ -216,7 +216,11 @@ ShellRoot {
   function track() {
     if (request || refreshing || requestQueue.length > 0 || !desktop) return
     send(["j/clients"], replies => {
-      if (!replies || replies[0] === lastClientsReply) return
+      if (!replies) return
+      if (replies[0] === lastClientsReply) {
+        if (padded) layoutGroups()   // close the gap once the window stops
+        return
+      }
       var clients = parseReply(replies[0])
       if (!clients) return
       lastClientsReply = replies[0]
@@ -263,12 +267,12 @@ ShellRoot {
   // Drags don't emit events either, and a floating window dragged over top-layer
   // tabs has to cover them right away. So while such a window is on screen (or a
   // floating group, whose tabs move with it), check positions often enough to
-  // notice a drag, and every frame while something moves.
+  // notice a drag, and faster than the screen refreshes while something moves.
   property bool tracking: false
   property bool moving: false
   property string lastFloats: ""
   Timer {
-    interval: root.moving ? 16 : 50
+    interval: root.moving ? 8 : 50
     repeat: true
     running: root.tracking
     onTriggered: root.track()
@@ -277,6 +281,36 @@ ShellRoot {
     id: movingStopped
     interval: 1000
     onTriggered: root.moving = false
+  }
+
+  // What's drawn is always a frame or two behind the window, so an exact cutout
+  // would leave a sliver of tab on top of a moving window. While a window moves,
+  // cut out a little more than it covers, plus how far each edge can get before
+  // the next cutout shows.
+  readonly property int padMargin: 16
+  readonly property real padSeconds: 0.06
+  readonly property int padHoldMs: 100
+  property bool padded: false
+  property var motion: ({})   // { address: { edges, changed, steps: [{ t, speeds }] } }
+
+  // How much to grow a window's cutout on each side: [left, top, right, bottom],
+  // or null if it isn't moving.
+  function motionPad(address, box) {
+    var now = Date.now()
+    // Measured outward, so a growing number means that edge moves outward.
+    var edges = [-box.x, -box.y, box.x + box.w, box.y + box.h]
+    var m = motion[address]
+    if (!m) { motion[address] = { edges: edges, changed: now, steps: [] }; return null }
+    if (edges.some((e, i) => e !== m.edges[i])) {
+      var seconds = Math.min(50, Math.max(16, now - m.changed)) / 1000
+      m.steps.push({ t: now, speeds: edges.map((e, i) => (e - m.edges[i]) / seconds) })
+      m.edges = edges
+      m.changed = now
+    }
+    m.steps = m.steps.filter(s => now - s.t < padHoldMs)
+    if (m.steps.length === 0) return null
+    return edges.map((e, i) =>
+      Math.round(padMargin + padSeconds * Math.max(0, ...m.steps.map(s => s.speeds[i]))))
   }
 
   Component.onCompleted: refresh()
@@ -346,6 +380,11 @@ ShellRoot {
       return !c.floating || stacking[f.address] > stacking[c.address]
     }
 
+    var pads = {}
+    for (var f of floats) pads[f.address] = root.motionPad(f.address, outerBox(f))
+    for (var a in root.motion) if (pads[a] === undefined) delete root.motion[a]
+    root.padded = Object.values(pads).some(p => p !== null)
+
     var seen = {}
     var out = []
     var strips = {}
@@ -400,7 +439,9 @@ ShellRoot {
         if (!isAbove(f, c)) continue
         var fb = outerBox(f)
         floatBoxes.push(fb)
-        var cut = { x: fb.x - mon.x - strip.x, y: fb.y - mon.y - strip.y, w: fb.w, h: fb.h, r: fb.r }
+        var pad = pads[f.address] || [0, 0, 0, 0]
+        var cut = { x: fb.x - mon.x - strip.x - pad[0], y: fb.y - mon.y - strip.y - pad[1],
+                    w: fb.w + pad[0] + pad[2], h: fb.h + pad[1] + pad[3], r: fb.r }
         if (cut.x < strip.w && cut.x + cut.w > 0 && cut.y < strip.h && cut.y + cut.h > 0) cuts.push(cut)
       }
       if (cuts.length > 0) covers[key] = cuts

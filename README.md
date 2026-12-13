@@ -52,7 +52,7 @@ resized or a floating one is dragged:
 | No groups | Every 3 seconds |
 | Groups | Every `pollMs` (400 ms) |
 | A floating group, or a scratchpad group with a floating window | Also every 50 ms, positions only |
-| The same, while one of those moves | Also every 16 ms, until a second after it stops |
+| The same, while one of those moves | Also every 8 ms, until a second after it stops |
 
 Tab geometry mirrors Hyprland's `CHyprGroupBarDecoration::draw`: the bar box
 spans the window plus its border, and tab *i* starts at
@@ -152,7 +152,10 @@ Hyprland's own tab bar comes back.
 - Stacked group bars (`group:groupbar:stacked`) aren't supported; the overlay
   draws nothing then.
 - When you drag a floating window over the tabs of a floating or scratchpad
-  group, the cutout trails about two frames behind it.
+  group, a small gap opens in the tabs around it, and closes when it stops. The
+  overlay draws about two frames behind the window, and the gap keeps the tabs
+  from showing on top of it. They still can for a moment when a drag starts or
+  on very fast shakes.
 - Hyprland doesn't report which windows have a hyprbars title bar, so the
   overlay works it out from Omarchy's rules. If your rules differ, set
   `noTitlebarClasses`; otherwise cutouts and floating groups' tabs can be off by
